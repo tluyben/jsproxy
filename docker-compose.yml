@@ -1,42 +1,42 @@
 version: '3.8'
 
+# ── environment variables consumed by this file ──────────────────────────────
+#
+#   ENDPORT          HTTP port jsproxy binds on host   (default: 80)
+#   HTTPS_PORT       HTTPS port jsproxy binds on host  (default: 443)
+#
+#   SMTP_BACKEND      Hostname of the real mail server  (default: 127.0.0.1)
+#   SMTP_BACKEND_PORT Port of the real mail server      (default: 2525)
+#
+# Set in .env or export before calling docker compose.
+# ─────────────────────────────────────────────────────────────────────────────
+
 services:
+
+  # ── production proxy ─────────────────────────────────────────────────────
   jsproxy:
     build: .
     ports:
-      - "80:80"
-      - "443:443"
+      - "${ENDPORT:-80}:${ENDPORT:-80}"
+      - "${HTTPS_PORT:-443}:${HTTPS_PORT:-443}"
     volumes:
       - ./data:/app/data
       - ./certs:/app/certs
       - ./logs:/app/logs
     environment:
       - NODE_ENV=production
-      - HTTP_PORT=80
-      - HTTPS_PORT=443
+      - HTTP_PORT=${ENDPORT:-80}
+      - HTTPS_PORT=${HTTPS_PORT:-443}
       - ENABLE_HTTPS=true
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:80/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:${ENDPORT:-80}/health"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 40s
 
-  # Optional: SQLite browser for database management
-  sqlite-web:
-    image: coleifer/sqlite-web
-    ports:
-      - "8080:8080"
-    volumes:
-      - ./data:/data
-    command: ["sqlite_web", "/data/current.db", "-H", "0.0.0.0", "-p", "8080"]
-    depends_on:
-      - jsproxy
-    profiles:
-      - tools
-
-  # Development version with non-privileged ports
+  # ── development proxy (non-privileged ports) ─────────────────────────────
   jsproxy-dev:
     build: .
     ports:
@@ -60,6 +60,39 @@ services:
       start_period: 40s
     profiles:
       - dev
+
+  # ── SMTP TCP proxy ────────────────────────────────────────────────────────
+  # Pure TCP pipe: 25/464/587 on the host → SMTP_BACKEND:SMTP_BACKEND_PORT.
+  # Activate with:  docker compose --profile smtp up
+  # Note: port 25 requires the container to run with cap_add: NET_BIND_SERVICE
+  # (already present because the jsproxy image runs as root in prod).
+  smtp-proxy:
+    build: .
+    command: node scripts/smtp-proxy.js
+    ports:
+      - "25:25"
+      - "464:464"
+      - "587:587"
+    environment:
+      - SMTP_BACKEND=${SMTP_BACKEND:-127.0.0.1}
+      - SMTP_BACKEND_PORT=${SMTP_BACKEND_PORT:-2525}
+      - SMTP_PORTS=25,464,587
+    restart: unless-stopped
+    profiles:
+      - smtp
+
+  # ── SQLite browser ────────────────────────────────────────────────────────
+  sqlite-web:
+    image: coleifer/sqlite-web
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+    command: ["sqlite_web", "/data/current.db", "-H", "0.0.0.0", "-p", "8080"]
+    depends_on:
+      - jsproxy
+    profiles:
+      - tools
 
 volumes:
   data:
