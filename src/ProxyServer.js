@@ -45,6 +45,23 @@ class ProxyServer {
       const protocol = req.connection.encrypted || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
       proxyReq.setHeader('X-Forwarded-Proto', protocol);
 
+      // TEMP DEBUG: log upstream auth header to diagnose missing-Authorization
+      // on the large-body streamed path. Remove once the bug is identified.
+      const upstreamAuth = proxyReq.getHeader('authorization');
+      const incomingAuth = req.headers.authorization;
+      this.logger.info('proxyReq upstream headers', {
+        domain:                 req._proxyDomain,
+        method:                 req.method,
+        url:                    req.url,
+        target:                 options.target,
+        incoming_has_auth:      !!incomingAuth,
+        incoming_auth_prefix:   String(incomingAuth || '').slice(0, 20),
+        upstream_has_auth:      !!upstreamAuth,
+        upstream_auth_prefix:   String(upstreamAuth || '').slice(0, 20),
+        content_length:         proxyReq.getHeader('content-length'),
+        transfer_encoding:      proxyReq.getHeader('transfer-encoding'),
+      });
+
       if (process.env.LOG_LEVEL === 'debug') {
         this.logger.debug('proxying request', {
           domain:  req._proxyDomain,
