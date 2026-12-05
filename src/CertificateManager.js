@@ -110,8 +110,7 @@ class CertificateManager {
         if (this.certificates.has(domain)) continue; // already loaded via .trusted.crt
         const keyName = isTrustedExt ? `${domain}.trusted.key` : `${domain}.key`;
         try {
-          const cert = await this.store.read(certFile);
-          const key  = await this.store.read(keyName);
+          const { cert, key } = await this._readPair(certFile, keyName);
           if (!cert || !key) throw new Error('missing cert or key');
           if (!await this.isCertificateValid(cert)) {
             this.logger.warn(`Certificate for ${domain} is expired or invalid`);
@@ -146,8 +145,7 @@ class CertificateManager {
         const domain = certFile.replace('.selfsigned.crt', '');
         if (this.certificates.has(domain)) continue;
         try {
-          const cert = await this.store.read(certFile);
-          const key = await this.store.read(`${domain}.selfsigned.key`);
+          const { cert, key } = await this._readPair(certFile, `${domain}.selfsigned.key`);
           if (!cert || !key) throw new Error('missing cert or key');
           if (!await this.isCertificateValid(cert)) {
             this.logger.warn(`Self-signed certificate for ${domain} is expired or invalid`);
@@ -215,14 +213,12 @@ class CertificateManager {
   }
 
   async getDefaultCertificate() {
-    const cert = await this.store.read('default.crt');
-    const key = await this.store.read('default.key');
+    const { cert, key } = await this._readPair('default.crt', 'default.key');
     if (cert && key) return { cert, key };
 
     this.logger.info('Generating self-signed default certificate');
     const generated = await this.generateSelfSignedCertificate('localhost');
-    await this.store.write('default.crt', generated.cert);
-    await this.store.write('default.key', generated.key);
+    await this.store.writePair('default.crt', generated.cert, 'default.key', generated.key);
     return generated;
   }
 
@@ -329,8 +325,7 @@ AQELBQADQQAGo8h5J9l8QO2s0/7RGYQwV5o4Yb0w9fX/b8d0+X9sR2Y6NJkPLYy4
 
   // Persist a self-signed cert pair under the .selfsigned.* keys
   async _writeSelfSigned(domain, cert, key) {
-    await this.store.write(`${domain}.selfsigned.crt`, cert);
-    await this.store.write(`${domain}.selfsigned.key`, key);
+    await this.store.writePair(`${domain}.selfsigned.crt`, cert, `${domain}.selfsigned.key`, key);
   }
 
   // Generate, persist, and cache a self-signed cert; schedule upgrade check for public domains
@@ -352,8 +347,7 @@ AQELBQADQQAGo8h5J9l8QO2s0/7RGYQwV5o4Yb0w9fX/b8d0+X9sR2Y6NJkPLYy4
     setTimeout(async () => {
       this.upgradingDomains.delete(domain);
       try {
-        const cert = await this.store.read(`${domain}.trusted.crt`);
-        const key = await this.store.read(`${domain}.trusted.key`);
+        const { cert, key } = await this._readPair(`${domain}.trusted.crt`, `${domain}.trusted.key`);
         if (cert && key && await this.isCertificateValid(cert)) {
           this.certificates.set(domain, { cert, key, type: 'trusted' });
           this.logger.info(`Upgraded ${domain} from self-signed to trusted cert`);
@@ -431,6 +425,32 @@ AQELBQADQQAGo8h5J9l8QO2s0/7RGYQwV5o4Yb0w9fX/b8d0+X9sR2Y6NJkPLYy4
 
   _sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
+  // True when `key` is the private key of `cert` (PEM strings or Buffers).
+  // A mismatched pair makes tls.createSecureContext throw on EVERY handshake.
+  static pairMatches(cert, key) {
+    try {
+      return new crypto.X509Certificate(cert).checkPrivateKey(crypto.createPrivateKey(key));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Read a cert + its key as ONE consistent pair. Returns { cert, key }, or
+  // { cert: null, key: null } when either is missing or the key does not belong
+  // to the cert. INCIDENT 2026-12-02 (saaspilot.app, fluxwall h4): two workers
+  // renewed the same name minutes apart; a third read the new .crt with the
+  // previous .key between the two writes, cached that pair as trusted, and
+  // failed 1 in 4 TLS handshakes for 3 days (ERR_OSSL_X509_KEY_VALUES_MISMATCH).
+  async _readPair(certKey, keyKey) {
+    const { cert, key } = await this.store.readPair(certKey, keyKey);
+    if (!cert || !key) return { cert: null, key: null };
+    if (!CertificateManager.pairMatches(cert, key)) {
+      this.logger.warn(`Certificate/key mismatch in store for ${certKey} — ignoring this pair`);
+      return { cert: null, key: null };
+    }
+    return { cert, key };
+  }
+
   // How long a TLS handshake may block waiting for a real cert before falling
   // back to self-signed (the ACME order keeps running in the background).
   _handshakeWaitMs() {
@@ -446,8 +466,7 @@ AQELBQADQQAGo8h5J9l8QO2s0/7RGYQwV5o4Yb0w9fX/b8d0+X9sR2Y6NJkPLYy4
     while (Date.now() - start < maxWaitMs) {
       await this._sleep(300);
       try {
-        const cert = await this.store.read(`${domain}.trusted.crt`);
-        const key = await this.store.read(`${domain}.trusted.key`);
+        const { cert, key } = await this._readPair(`${domain}.trusted.crt`, `${domain}.trusted.key`);
         if (cert && key && await this.isCertificateValid(cert)) {
           const entry = { cert, key, type: 'trusted' };
           this.certificates.set(domain, entry);
@@ -564,12 +583,19 @@ AQELBQADQQAGo8h5J9l8QO2s0/7RGYQwV5o4Yb0w9fX/b8d0+X9sR2Y6NJkPLYy4
           certDomain = domainMapping.domain;
         }
 
-        const certificate = await this.ensureCertificate(certDomain, isDomainValidated);
-
-        const context = tls.createSecureContext({
-          cert: certificate.cert,
-          key: certificate.key
-        });
+        let certificate = await this.ensureCertificate(certDomain, isDomainValidated);
+        let context;
+        try {
+          context = tls.createSecureContext({ cert: certificate.cert, key: certificate.key });
+        } catch (ctxErr) {
+          // A cached pair that cannot make a context (e.g. key values mismatch)
+          // would otherwise fail every handshake until the cert expires. Drop
+          // it from the caches and load once more from the store.
+          this.logger.warn(`Unusable cached certificate for ${certDomain} (${ctxErr.code || ctxErr.message}) — evicting and reloading`);
+          this._evictCached(certDomain);
+          certificate = await this.ensureCertificate(certDomain, isDomainValidated);
+          context = tls.createSecureContext({ cert: certificate.cert, key: certificate.key });
+        }
 
         callback(null, context);
       } catch (error) {
@@ -577,6 +603,12 @@ AQELBQADQQAGo8h5J9l8QO2s0/7RGYQwV5o4Yb0w9fX/b8d0+X9sR2Y6NJkPLYy4
         callback(error);
       }
     };
+  }
+
+  // Forget a name in every in-memory cache (per-host and wildcard).
+  _evictCached(certDomain) {
+    if (certDomain.startsWith('*.')) this.wildcardCerts.delete(certDomain.slice(2));
+    else this.certificates.delete(certDomain);
   }
 
   async ensureCertificate(domain, isDomainValidated = false) {
@@ -616,8 +648,7 @@ AQELBQADQQAGo8h5J9l8QO2s0/7RGYQwV5o4Yb0w9fX/b8d0+X9sR2Y6NJkPLYy4
 
     // Store: trusted first (.trusted.crt / .trusted.key)
     try {
-      const cert = await this.store.read(`${domain}.trusted.crt`);
-      const key = await this.store.read(`${domain}.trusted.key`);
+      const { cert, key } = await this._readPair(`${domain}.trusted.crt`, `${domain}.trusted.key`);
       if (cert && key && await this.isCertificateValid(cert)) {
         const entry = { cert, key, type: 'trusted' };
         this.certificates.set(domain, entry);
@@ -627,8 +658,7 @@ AQELBQADQQAGo8h5J9l8QO2s0/7RGYQwV5o4Yb0w9fX/b8d0+X9sR2Y6NJkPLYy4
 
     // Store: self-signed (.selfsigned.crt / .selfsigned.key)
     try {
-      const cert = await this.store.read(`${domain}.selfsigned.crt`);
-      const key = await this.store.read(`${domain}.selfsigned.key`);
+      const { cert, key } = await this._readPair(`${domain}.selfsigned.crt`, `${domain}.selfsigned.key`);
       if (cert && key && await this.isCertificateValid(cert)) {
         const entry = { cert, key, type: 'selfsigned' };
         this.certificates.set(domain, entry);
@@ -696,8 +726,7 @@ AQELBQADQQAGo8h5J9l8QO2s0/7RGYQwV5o4Yb0w9fX/b8d0+X9sR2Y6NJkPLYy4
     }
 
     try {
-      const cert = await this.store.read(`wildcard.${mainDomain}.crt`);
-      const key = await this.store.read(`wildcard.${mainDomain}.key`);
+      const { cert, key } = await this._readPair(`wildcard.${mainDomain}.crt`, `wildcard.${mainDomain}.key`);
 
       if (cert && key && await this.isCertificateValid(cert)) {
         const certificate = { cert, key };
@@ -856,8 +885,7 @@ AQELBQADQQAGo8h5J9l8QO2s0/7RGYQwV5o4Yb0w9fX/b8d0+X9sR2Y6NJkPLYy4
     }
 
     try {
-      const cert = await this.store.read(`wildcard.${mainDomain}.crt`);
-      const key = await this.store.read(`wildcard.${mainDomain}.key`);
+      const { cert, key } = await this._readPair(`wildcard.${mainDomain}.crt`, `wildcard.${mainDomain}.key`);
 
       if (cert && key && await this.isCertificateValid(cert)) {
         const certificate = { cert, key };
@@ -1012,8 +1040,7 @@ AQELBQADQQAGo8h5J9l8QO2s0/7RGYQwV5o4Yb0w9fX/b8d0+X9sR2Y6NJkPLYy4
         challengeRemoveFn: this.challengeRemoveFn.bind(this)
       });
 
-      await this.store.write(`${domain}.trusted.crt`, cert);
-      await this.store.write(`${domain}.trusted.key`, key);
+      await this.store.writePair(`${domain}.trusted.crt`, cert, `${domain}.trusted.key`, key);
 
       this.logger.info(`Certificate obtained and saved for: ${domain}`);
 
@@ -1077,8 +1104,7 @@ AQELBQADQQAGo8h5J9l8QO2s0/7RGYQwV5o4Yb0w9fX/b8d0+X9sR2Y6NJkPLYy4
     const finalizedOrder = await this.acmeClient.finalizeOrder(pending.order, csr);
     const cert = await this.acmeClient.getCertificate(finalizedOrder);
 
-    await this.store.write(`wildcard.${mainDomain}.crt`, cert);
-    await this.store.write(`wildcard.${mainDomain}.key`, key);
+    await this.store.writePair(`wildcard.${mainDomain}.crt`, cert, `wildcard.${mainDomain}.key`, key);
 
     this.logger.info(`Wildcard certificate obtained and saved for *.${mainDomain}`);
     return { cert: Buffer.from(cert), key: Buffer.from(key) };

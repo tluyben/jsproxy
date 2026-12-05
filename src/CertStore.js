@@ -23,6 +23,8 @@
  *   write(key, data)    atomic where the backend allows it
  *   delete(key)         no-op if absent
  *   rename(from, to)    move a key (may throw if `from` is absent)
+ *   readPair(c, k) -> { cert, key }   one consistent read of a cert + key
+ *   writePair(c, cert, k, key)        atomic (db) / key-then-cert (disk)
  */
 
 const fs = require('fs').promises;
@@ -94,6 +96,18 @@ class DiskCertStore {
     await fs.mkdir(path.dirname(dst), { recursive: true });
     await fs.rename(this._path(from), dst);
   }
+
+  // A cert and its key. Two files cannot be read atomically, so callers verify
+  // the pair (CertificateManager._readPair) and treat a mismatch as absent.
+  async readPair(certKey, keyKey) {
+    return { cert: await this.read(certKey), key: await this.read(keyKey) };
+  }
+
+  // Key first, cert last: a reader that sees the new cert also sees its key.
+  async writePair(certKey, cert, keyKey, key) {
+    await this.write(keyKey, key);
+    await this.write(certKey, cert);
+  }
 }
 
 class DbCertStore {
@@ -154,6 +168,29 @@ class DbCertStore {
   async readText(key) {
     const buf = await this.read(key);
     return buf == null ? null : buf.toString('utf8');
+  }
+
+  // Both rows in ONE statement = one consistent snapshot (never a new cert
+  // with the previous key while another worker is writing the pair).
+  async readPair(certKey, keyKey) {
+    const rows = await this._all('SELECT key, value FROM cert_store WHERE key IN (?, ?)', [certKey, keyKey]);
+    const get = (k) => {
+      const r = rows.find(x => x.key === k);
+      if (!r || r.value == null) return null;
+      return Buffer.isBuffer(r.value) ? r.value : Buffer.from(r.value);
+    };
+    return { cert: get(certKey), key: get(keyKey) };
+  }
+
+  // Both rows in ONE statement = atomic (SQLite runs a statement as a transaction).
+  async writePair(certKey, cert, keyKey, key) {
+    const c = Buffer.isBuffer(cert) ? cert : Buffer.from(cert);
+    const k = Buffer.isBuffer(key) ? key : Buffer.from(key);
+    await this._run(
+      `INSERT INTO cert_store (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP), (?, ?, CURRENT_TIMESTAMP)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`,
+      [certKey, c, keyKey, k]
+    );
   }
 
   async write(key, data) {
